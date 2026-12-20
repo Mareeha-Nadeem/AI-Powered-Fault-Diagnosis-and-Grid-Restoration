@@ -68,6 +68,24 @@ def apply_switch_plan(net: pp.pandapowerNet, operations: list[dict]) -> pp.panda
     return candidate
 
 
+def loads_unreachable_with_available_switches(net: pp.pandapowerNet) -> list[str]:
+    """Find loads no switching plan can connect to a source using available lines."""
+    candidate = deepcopy(net)
+    for line_idx, line in candidate.line.iterrows():
+        line_name = str(line.get("name", "")).upper()
+        line_switches = candidate.switch[
+            (candidate.switch.et == "l") & (candidate.switch.element == line_idx)
+        ]
+        if line_name.startswith("TIE"):
+            candidate.line.at[line_idx, "in_service"] = True
+        elif not candidate.line.at[line_idx, "in_service"]:
+            continue
+        if not line_switches.empty:
+            candidate.switch.loc[line_switches.index, "closed"] = True
+    _, unsupplied_loads = _unsupplied(candidate)
+    return sorted(unsupplied_loads)
+
+
 def _radial(candidate: pp.pandapowerNet) -> bool:
     graph = nx.Graph()
     graph.add_nodes_from(

@@ -3,13 +3,27 @@
 import math
 
 from .base import StructuredAgent
+from rag.categories import (
+    DISTRIBUTION_NETWORKS,
+    DISTRIBUTION_RESTORATION,
+    PROJECT_NETWORK,
+)
 
 
 class RestorationPlanningAgent(StructuredAgent):
     role = "simulated restoration planner"
+    retrieval_categories = (
+        DISTRIBUTION_RESTORATION,
+        DISTRIBUTION_NETWORKS,
+        PROJECT_NETWORK,
+    )
     output_contract = (
         "Return keys proposed_action, objective, estimated_load_restoration_mw, and notes. "
+        "objective and notes must each be plain strings, not arrays or objects. "
+        "estimated_load_restoration_mw must be a non-negative number. "
         "proposed_action must be a JSON array of {operation: open|close, component: switch ID}. "
+        "Example shape: {\"proposed_action\": [], \"objective\": \"...\", "
+        "\"estimated_load_restoration_mw\": 0.0, \"notes\": \"...\"}. "
         "Never execute actions."
     )
 

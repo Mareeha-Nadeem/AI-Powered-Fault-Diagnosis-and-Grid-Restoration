@@ -14,7 +14,7 @@ class AgentSettings:
     base_url: str
     chat_model: str
     embedding_model: str
-    timeout_seconds: int = 45
+    timeout_seconds: int = 180
 
     @classmethod
     def from_env(cls) -> "AgentSettings":
@@ -23,7 +23,7 @@ class AgentSettings:
             base_url=os.getenv("LLM_BASE_URL", "https://api.openai.com/v1").rstrip("/"),
             chat_model=os.getenv("LLM_MODEL", "gpt-4o-mini").strip(),
             embedding_model=os.getenv("LLM_EMBEDDING_MODEL", "text-embedding-3-small").strip(),
-            timeout_seconds=int(os.getenv("LLM_TIMEOUT_SECONDS", "45")),
+            timeout_seconds=int(os.getenv("LLM_TIMEOUT_SECONDS", "180")),
         )
 
     @property

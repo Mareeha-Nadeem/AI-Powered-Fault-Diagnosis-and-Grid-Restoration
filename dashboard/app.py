@@ -27,9 +27,6 @@ from simulation.runner import run_scenario
 from simulation.short_circuit import run_short_circuit_study
 from simulation.topology import network_topology
 
-DOCUMENT_DIR = ROOT / "data" / "documents"
-DOCUMENT_DIR.mkdir(parents=True, exist_ok=True)
-
 st.set_page_config(
     page_title="AI-Powered Fault Diagnosis and Grid Restoration",
     page_icon="⚡",
@@ -171,7 +168,6 @@ def main():
     settings = AgentSettings.from_env()
     st.sidebar.subheader("Services")
     st.sidebar.write("LLM:", "Configured" if settings.configured else "Not configured")
-    st.sidebar.write("Indexed RAG documents:", knowledge_store().document_count())
     if not settings.configured:
         st.sidebar.caption("Set LLM_API_KEY in a local .env file to enable AI agents.")
 
@@ -325,34 +321,7 @@ def main():
                     ))
 
     with tabs[3]:
-        st.subheader("Shared engineering knowledge base")
-        st.write(
-            "Add your approved engineering references to `data/documents` or upload "
-            "plain text, Markdown, CSV, or JSON files here."
-        )
-        uploads = st.file_uploader(
-            "Upload local reference documents",
-            type=["txt", "md", "csv", "json"],
-            accept_multiple_files=True,
-        )
-        supported_files = [
-            path for path in DOCUMENT_DIR.rglob("*")
-            if path.is_file() and path.suffix.lower() in KnowledgeStore.SUPPORTED_SUFFIXES
-        ]
-        if st.button("Index documents", disabled=not uploads and not supported_files):
-            for uploaded in uploads or []:
-                target = DOCUMENT_DIR / Path(uploaded.name).name
-                target.write_bytes(uploaded.getvalue())
-            try:
-                with st.spinner("Generating embeddings and indexing documents..."):
-                    indexed = knowledge_store().ingest_directory(DOCUMENT_DIR)
-            except RuntimeError as exc:
-                st.error(str(exc))
-            else:
-                st.success(
-                    f"Indexed {indexed['documents']} documents into {indexed['chunks']} chunks."
-                )
-
+        st.subheader("Agent analysis")
         event = st.session_state.get("event")
         if not event:
             st.info("Inject a simulated fault first to run the four-agent workflow.")
@@ -364,18 +333,41 @@ def main():
         else:
             retries = st.slider("Maximum planning revisions", 0, 3, 2)
             if st.button("Run diagnosis → impact → plan → safety review", type="primary"):
-                try:
-                    with st.spinner("Running the structured agent workflow..."):
-                        st.session_state["agent_workflow"] = run_agent_workflow(
-                            net,
-                            event,
-                            st.session_state["faulted_net"],
-                            knowledge=knowledge_store(),
-                            max_retries=retries,
-                            limits=limits,
+                st.session_state.pop("agent_workflow", None)
+                progress = st.status("Preparing agent workflow...", expanded=True)
+
+                def report_progress(message: str) -> None:
+                    if "waiting for model response" in message:
+                        message = (
+                            f"{message} (timeout: {settings.timeout_seconds}s)"
                         )
+                    progress.write(message)
+                    progress.update(label=message, state="running", expanded=True)
+
+                try:
+                    workflow_result = run_agent_workflow(
+                        net,
+                        event,
+                        st.session_state["faulted_net"],
+                        knowledge=knowledge_store(),
+                        max_retries=retries,
+                        limits=limits,
+                        progress_callback=report_progress,
+                    )
                 except RuntimeError as exc:
+                    progress.update(
+                        label="Agent workflow stopped with an error",
+                        state="error",
+                        expanded=True,
+                    )
                     st.error(str(exc))
+                else:
+                    st.session_state["agent_workflow"] = workflow_result
+                    progress.update(
+                        label="Agent workflow complete",
+                        state="complete",
+                        expanded=True,
+                    )
         workflow = st.session_state.get("agent_workflow")
         if workflow:
             for key, title in (
@@ -385,7 +377,42 @@ def main():
                 ("safety_review", "Safety review"),
             ):
                 with st.expander(title, expanded=key == "diagnosis"):
-                    st.json(workflow[key])
+                    agent_result = workflow[key]
+                    if "output" in agent_result:
+                        st.json(agent_result["output"])
+                    else:
+                        st.json({
+                            field: value
+                            for field, value in agent_result.items()
+                            if field not in {"references", "knowledge_status"}
+                        })
+                    references = agent_result.get("references", [])
+                    if references:
+                        st.caption("Retrieved engineering sources")
+                        st.dataframe(
+                            [
+                                {
+                                    "title": reference.get("title"),
+                                    "source": (
+                                        reference.get("source_url")
+                                        or reference.get("source")
+                                    ),
+                                    "category": reference.get("category"),
+                                    "page": reference.get("page_number"),
+                                    "similarity": round(reference.get("score", 0), 4),
+                                }
+                                for reference in references
+                            ],
+                            width="stretch",
+                            hide_index=True,
+                        )
+                    elif agent_result.get("knowledge_status") in {
+                        "no_relevant_sources", "unavailable",
+                    }:
+                        st.info(
+                            "No relevant engineering source was retrieved; treat the agent's "
+                            "engineering conclusions as unsupported."
+                        )
             st.subheader("Deterministic Pandapower validation")
             st.json(workflow["validation"])
 

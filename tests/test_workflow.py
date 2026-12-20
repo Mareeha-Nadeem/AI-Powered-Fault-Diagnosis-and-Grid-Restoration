@@ -6,15 +6,21 @@ import pytest
 from detection.rule_engine import DetectionLimits, detect_faults
 from grid_stub.build_grid import build_grid
 from orchestration.workflow import (
+    _validation_failure_summary,
     approve_and_apply_restoration,
     reject_restoration,
     run_agent_workflow,
     simulate_fault_event,
 )
-from restoration.validator import apply_switch_plan, validate_switch_plan
+from restoration.validator import (
+    apply_switch_plan,
+    loads_unreachable_with_available_switches,
+    validate_switch_plan,
+)
 from evaluation.metrics import classification_metrics
 from evaluation.metrics import detection_metrics
 from rag.store import KnowledgeStore
+from simulation.faults import inject_fault
 from simulation.runner import run_scenario
 from simulation.short_circuit import run_short_circuit_study
 from simulation.topology import network_topology
@@ -123,6 +129,73 @@ def test_switch_plan_validation_rejects_loop_and_does_not_mutate_input():
     assert not report["valid"]
     assert bool(candidate.line.loc[32, "in_service"])
     assert bool(net.line.loc[32, "in_service"]) == initial_status
+
+
+def test_reachability_check_detects_source_line_outage_but_not_restorable_l8():
+    source_outage = build_grid()
+    inject_fault(source_outage, "line_outage", "L1")
+    unreachable = loads_unreachable_with_available_switches(source_outage)
+    assert len(unreachable) == 32
+
+    downstream_outage = build_grid()
+    inject_fault(downstream_outage, "line_outage", "L8")
+    assert loads_unreachable_with_available_switches(downstream_outage) == []
+
+
+def test_workflow_skips_llm_planning_when_switches_cannot_reconnect_loads(monkeypatch):
+    import orchestration.workflow as workflow
+
+    monkeypatch.setattr(workflow, "save_json", lambda result: None)
+    net = build_grid()
+    event, faulted_net = simulate_fault_event(net, "line_outage", "L1")
+
+    class FakeDiagnosis:
+        def analyze(self, alerts, measurements, topology):
+            return {"output": {"diagnosis": "source-side outage"}}
+
+    class FakeImpact:
+        def analyze(self, diagnosis, measurements, topology):
+            return {"output": {"affected_buses": [], "interrupted_loads": []}}
+
+    class MustNotRun:
+        def analyze(self, *args, **kwargs):
+            raise AssertionError("Infeasible switching topology must skip LLM agents")
+
+    progress = []
+    result = run_agent_workflow(
+        net,
+        event,
+        faulted_net,
+        knowledge=object(),
+        max_retries=2,
+        diagnosis_agent=FakeDiagnosis(),
+        impact_agent=FakeImpact(),
+        planning_agent=MustNotRun(),
+        safety_agent=MustNotRun(),
+        progress_callback=progress.append,
+    )
+
+    assert result["planning_attempts"] == 0
+    assert result["validation"]["valid"] is False
+    assert len(result["validation"]["unrestorable_loads"]) == 32
+    assert result["restoration_plan"]["status"] == "skipped"
+    assert result["safety_review"]["status"] == "skipped"
+    assert any("no feasible switching path" in message for message in progress)
+
+
+def test_validation_failure_summary_explains_why_a_plan_needs_revision():
+    summary = _validation_failure_summary({
+        "converged": True,
+        "unsupplied_loads": ["LD5", "LD6"],
+        "violations": [
+            {"type": "voltage", "element": "BUS18", "value": 0.84,
+             "limit": [0.89, 1.05]},
+        ],
+    })
+
+    assert "2 unsupplied load(s): LD5, LD6" in summary
+    assert "voltage at BUS18" in summary
+    assert "observed 0.84" in summary
 
 
 def test_human_rejection_records_decision_without_applying_a_plan(monkeypatch):
@@ -248,3 +321,29 @@ def test_openai_compatible_client_uses_configured_chat_and_embedding_endpoints(m
     assert requests[0][0].full_url.endswith("/chat/completions")
     assert requests[1][0].full_url.endswith("/embeddings")
     assert requests[0][0].get_header("Authorization") == "Bearer test-secret"
+    chat_payload = json.loads(requests[0][0].data.decode("utf-8"))
+    assert chat_payload["response_format"] == {"type": "json_object"}
+    assert "json" in " ".join(
+        message["content"] for message in chat_payload["messages"]
+    )
+
+
+def test_openai_compatible_client_reports_response_timeout(monkeypatch):
+    import agents.client as llm_client
+    from agents.config import AgentSettings
+
+    def fake_urlopen(request, timeout):
+        raise TimeoutError("The read operation timed out")
+
+    monkeypatch.setattr(llm_client, "urlopen", fake_urlopen)
+    client = llm_client.OpenAICompatibleClient(
+        AgentSettings(
+            "test-secret",
+            "https://example.test/v1",
+            "chat-model",
+            "embed-model",
+            timeout_seconds=180,
+        )
+    )
+    with pytest.raises(RuntimeError, match="timed out after 180 seconds"):
+        client.chat_json("system json", "payload")

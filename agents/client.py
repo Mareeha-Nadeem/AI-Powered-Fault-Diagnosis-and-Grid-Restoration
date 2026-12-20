@@ -34,7 +34,19 @@ class OpenAICompatibleClient:
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:500]
             raise RuntimeError(f"LLM service returned HTTP {exc.code}: {detail}") from exc
-        except (URLError, TimeoutError, OSError) as exc:
+        except TimeoutError as exc:
+            raise RuntimeError(
+                f"LLM service timed out after {self.settings.timeout_seconds} seconds "
+                "waiting for a response."
+            ) from exc
+        except URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise RuntimeError(
+                    f"LLM service timed out after {self.settings.timeout_seconds} seconds "
+                    "waiting for a response."
+                ) from exc
+            raise RuntimeError(f"Could not reach the configured LLM service: {exc}") from exc
+        except OSError as exc:
             raise RuntimeError(f"Could not reach the configured LLM service: {exc}") from exc
         try:
             data = json.loads(body)
@@ -45,12 +57,15 @@ class OpenAICompatibleClient:
         return data
 
     def chat_json(self, system_prompt: str, user_prompt: str) -> dict:
+        json_system_prompt = (
+            f"{system_prompt}\nReturn a valid json object that follows the requested schema."
+        )
         response = self._post("chat/completions", {
             "model": self.settings.chat_model,
             "temperature": 0,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": json_system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         })

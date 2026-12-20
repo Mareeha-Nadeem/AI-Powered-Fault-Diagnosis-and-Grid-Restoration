@@ -3,10 +3,20 @@
 import math
 
 from .base import StructuredAgent
+from rag.categories import (
+    DISTRIBUTION_NETWORKS,
+    ELECTRICAL_FUNDAMENTALS,
+    PROJECT_NETWORK,
+)
 
 
 class ImpactAnalysisAgent(StructuredAgent):
     role = "distribution-grid impact analyst"
+    retrieval_categories = (
+        DISTRIBUTION_NETWORKS,
+        ELECTRICAL_FUNDAMENTALS,
+        PROJECT_NETWORK,
+    )
     output_contract = (
         "Return keys affected_buses, interrupted_loads, affected_feeders, "
         "estimated_unserved_power_mw, severity, and reasoning. Lists must be JSON arrays."
