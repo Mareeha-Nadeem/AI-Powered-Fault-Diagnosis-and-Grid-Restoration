@@ -1,26 +1,41 @@
 """FastAPI endpoints for the independent simulation service."""
 
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from grid_stub.build_grid import build_grid
 from simulation.runner import inject_fault, run_scenario
 from simulation.scenarios import SCENARIOS
-from .db import Base, SessionLocal, engine
+from . import db
 from .models import ScenarioRun
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-app = FastAPI(title="GridSentinel Simulation API", version="1.0.0")
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    """Initialize optional MySQL at startup without blocking app availability."""
+    application.state.database_configured = db.is_database_configured()
+    application.state.database_connected = (
+        db.initialize_database(retry=True) if application.state.database_configured else False
+    )
+    try:
+        yield
+    finally:
+        db.close_database()
+        application.state.database_connected = False
+
+
+app = FastAPI(title="GridSentinel Simulation API", version="1.0.0", lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"],
                    allow_headers=["*"], allow_credentials=False)
 GRID = build_grid()
-if engine is not None:
-    Base.metadata.create_all(engine)
 
 
 class SimulateRequest(BaseModel):
@@ -35,14 +50,22 @@ class FaultRequest(BaseModel):
 
 def get_db():
     """Yield an optional database session."""
-    if SessionLocal is None:
+    if db.SessionLocal is None or not db.database_connected:
         yield None
         return
-    db = SessionLocal()
+    session = db.SessionLocal()
     try:
-        yield db
+        session.execute(text("SELECT 1"))
+    except Exception as exc:
+        logger.warning("MySQL became unavailable: %s", exc)
+        session.close()
+        db.mark_database_unavailable()
+        yield None
+        return
+    try:
+        yield session
     finally:
-        db.close()
+        session.close()
 
 
 def _persist(result: dict, db: Session | None) -> dict:
@@ -53,7 +76,8 @@ def _persist(result: dict, db: Session | None) -> dict:
 @app.get("/health")
 def health() -> dict:
     """Return service health and database configuration state."""
-    return {"status": "ok", "database_configured": SessionLocal is not None}
+    return {"status": "ok", "database_configured": db.is_database_configured(),
+            "database_connected": db.database_connected}
 
 
 @app.get("/topology")
@@ -127,7 +151,7 @@ def fault(request: FaultRequest, db: Session | None = Depends(get_db)) -> dict:
 def runs(limit: int = 50, db: Session | None = Depends(get_db)) -> dict:
     """List recent persisted runs."""
     if db is None:
-        raise HTTPException(status_code=503, detail="MySQL is not configured")
+        raise HTTPException(status_code=503, detail="Database not available")
     records = db.query(ScenarioRun).order_by(ScenarioRun.id.desc()).limit(min(max(limit, 1), 500)).all()
     return {"runs": [{"id": row.id, "scenario": row.scenario,
                        "timestamp": row.timestamp.isoformat(), "converged": row.converged}
@@ -138,7 +162,7 @@ def runs(limit: int = 50, db: Session | None = Depends(get_db)) -> dict:
 def get_run(run_id: int, db: Session | None = Depends(get_db)) -> dict:
     """Return one stored run and its result JSON."""
     if db is None:
-        raise HTTPException(status_code=503, detail="MySQL is not configured")
+        raise HTTPException(status_code=503, detail="Database not available")
     row = db.get(ScenarioRun, run_id)
     if row is None:
         raise HTTPException(status_code=404, detail="Run not found")

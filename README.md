@@ -2,7 +2,7 @@
 
 An independent backend simulation package. The grid in `grid_stub/build_grid.py` is a temporary example and can be replaced as long as it returns a pandapower network with named components.
 
-## Install on Windows with Laragon MySQL
+## Install on Windows
 
 Use Python 3.11 and run these commands from this directory in PowerShell:
 
@@ -14,7 +14,9 @@ pip install -r requirements.txt
 Copy-Item .env.example .env
 ```
 
-Start MySQL in Laragon. Create the database and table by running `sql/create_tables.sql` in HeidiSQL or the MySQL client. Set `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, and `DB_NAME` in `.env` to your Laragon values. Do not commit `.env`.
+The API and simulations work without MySQL. Copying `.env.example` is optional. The database is enabled only when non-empty `DB_HOST`, `DB_USER`, and `DB_NAME` values are present. `DB_PASSWORD` may be empty (the common Laragon root setup), and `DB_PORT` defaults to `3306`.
+
+To enable MySQL persistence on Windows with Laragon, start MySQL and create the database and table by running `sql/create_tables.sql` in HeidiSQL or the MySQL client. Uncomment and set the `DB_*` values in `.env`; do not commit `.env`. Startup attempts a connection with a short timeout. If the database is stopped or unreachable, the service still starts and simulation results continue to be written to `data/results/` as JSON. When MySQL is reachable, runs are also saved to `scenario_runs`.
 
 ## Run a simulation
 
@@ -34,6 +36,8 @@ uvicorn api.main:app --reload
 ```
 
 Endpoints: `GET /health`, `GET /topology`, `GET /scenarios`, `POST /simulate`, `POST /inject-fault`, `GET /runs`, and `GET /runs/{id}`. Example request bodies:
+
+Only `GET /runs` and `GET /runs/{id}` require an available MySQL database. They return HTTP 503 with `{"detail":"Database not available"}` when it is not available. `/health` reports separate `database_configured` and `database_connected` flags. All other endpoints, including both simulation POST routes, work without MySQL; JSON results are still saved locally.
 
 ```json
 {"scenario":"line_outage","params":{"element":"L3"}}

@@ -4,22 +4,25 @@ import pandapower as pp
 import pytest
 import asyncio
 import json
+import socket
 
 from grid_stub.build_grid import build_grid
 from simulation.runner import _unsupplied, inject_fault, run_scenario
+from simulation import results as result_store
 from api.main import app
 
 
-def _get_asgi(path):
-    """Issue a minimal HTTP GET directly to ASGI, without a test-client extra."""
+async def _call_asgi(method, path, payload=None):
+    """Issue a minimal HTTP request directly to ASGI, without test-client extras."""
     messages = []
     request_sent = False
+    body = json.dumps(payload).encode() if payload is not None else b""
 
     async def receive():
         nonlocal request_sent
         if not request_sent:
             request_sent = True
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.request", "body": body, "more_body": False}
         return {"type": "http.disconnect"}
 
     async def send(message):
@@ -27,15 +30,21 @@ def _get_asgi(path):
 
     scope = {
         "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
-        "http_version": "1.1", "method": "GET", "scheme": "http",
+        "http_version": "1.1", "method": method, "scheme": "http",
         "path": path, "raw_path": path.encode(), "query_string": b"",
-        "headers": [], "client": ("testclient", 123), "server": ("testserver", 80),
+        "headers": [(b"content-type", b"application/json")] if payload is not None else [],
+        "client": ("testclient", 123), "server": ("testserver", 80),
     }
-    asyncio.run(app(scope, receive, send))
+    await app(scope, receive, send)
     status = next(msg["status"] for msg in messages if msg["type"] == "http.response.start")
     body = b"".join(msg.get("body", b"") for msg in messages
                     if msg["type"] == "http.response.body")
     return status, json.loads(body)
+
+
+def _get_asgi(path):
+    """Issue an HTTP GET to the app without requiring httpx/TestClient."""
+    return asyncio.run(_call_asgi("GET", path))
 
 
 def test_grid_converges():
@@ -107,3 +116,57 @@ def test_unsupplied_lists_contain_names(monkeypatch):
     assert result["unsupplied_loads"]
     assert set(result["unsupplied_buses"]) <= set(build_grid().bus.name)
     assert set(result["unsupplied_loads"]) <= set(build_grid().load.name)
+
+
+@pytest.mark.parametrize("database_mode", ["unconfigured", "unreachable"])
+def test_app_runs_without_available_database(monkeypatch, database_mode):
+    db_vars = ("DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME")
+    for key in db_vars:
+        monkeypatch.delenv(key, raising=False)
+
+    if database_mode == "unreachable":
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            unused_port = listener.getsockname()[1]
+        monkeypatch.setenv("DB_HOST", "127.0.0.1")
+        monkeypatch.setenv("DB_PORT", str(unused_port))
+        monkeypatch.setenv("DB_USER", "root")
+        monkeypatch.setenv("DB_PASSWORD", "")
+        monkeypatch.setenv("DB_NAME", "gridsentinel")
+
+    async def exercise_app():
+        async with app.router.lifespan_context(app):
+            health_status, health_data = await _call_asgi("GET", "/health")
+            assert health_status == 200
+            assert health_data == {
+                "status": "ok",
+                "database_configured": database_mode == "unreachable",
+                "database_connected": False,
+            }
+            for path in ("/scenarios", "/topology"):
+                status, _ = await _call_asgi("GET", path)
+                assert status == 200
+
+            results_dir = result_store.RESULT_DIR
+            previous_files = set(results_dir.glob("*.json")) if results_dir.exists() else set()
+            simulate_status, simulate_data = await _call_asgi(
+                "POST", "/simulate", {"scenario": "normal_day", "params": {}}
+            )
+            assert simulate_status == 200
+            assert simulate_data["run_id"] is None
+            assert results_dir.exists()
+            assert set(results_dir.glob("*.json")) - previous_files
+
+            fault_status, fault_data = await _call_asgi(
+                "POST", "/inject-fault",
+                {"fault_type": "line_outage", "element_id": "L3"},
+            )
+            assert fault_status == 200
+            assert fault_data["run_id"] is None
+
+            for path in ("/runs", "/runs/1"):
+                status, error = await _call_asgi("GET", path)
+                assert status == 503
+                assert error == {"detail": "Database not available"}
+
+    asyncio.run(exercise_app())
