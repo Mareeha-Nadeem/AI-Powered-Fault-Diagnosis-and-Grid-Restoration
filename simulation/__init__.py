@@ -1,1 +1,1 @@
-"""Independent GridSentinel simulation package."""
+"""Distribution-grid simulation package."""

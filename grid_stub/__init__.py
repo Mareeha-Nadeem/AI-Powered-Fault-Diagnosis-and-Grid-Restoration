@@ -1,1 +1,1 @@
-"""Replaceable example grid for GridSentinel AI."""
+"""Replaceable distribution-grid model."""

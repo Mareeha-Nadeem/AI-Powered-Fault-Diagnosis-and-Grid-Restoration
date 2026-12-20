@@ -16,11 +16,8 @@ def inject_fault(net: pp.pandapowerNet, fault_type: str, element_id: str) -> Non
         matches = net.trafo.index[net.trafo.name == element_id]
         if len(matches) == 0:
             raise ValueError(f"Unknown transformer: {element_id}")
-        lv_bus = net.trafo.at[matches[0], "lv_bus"]
-        loads = net.load.index[net.load.bus == lv_bus]
-        if len(loads) == 0:
-            raise ValueError(f"No loads on transformer {element_id}")
-        net.load.loc[loads, "scaling"] *= 4.0
+        from .scenarios import apply_scenario
+        apply_scenario(net, "transformer_overload", {"element": element_id, "factor": 3.0})
     elif fault_type == "feeder_breaker_trip":
         matches = net.switch.index[net.switch.name == element_id]
         if len(matches) == 0:
