@@ -1,8 +1,12 @@
 .env
 .venv/
+node_modules/
 __pycache__/
 .pytest_cache/
 data/results/*.json
+data/rag.sqlite3
+data/documents/*
+!data/documents/.gitkeep
 
 pytest-cache-files-*/
 .vscode/

@@ -1,89 +1,82 @@
-# GridSentinel AI simulation service
+# AI-Powered Fault Diagnosis and Grid Restoration
 
-An independent backend simulation package. The grid in `grid_stub/build_grid.py` is a temporary example and can be replaced as long as it returns a pandapower network with named components.
+AI-Powered Fault Diagnosis and Grid Restoration is a distribution-grid monitoring and restoration application. It combines pandapower electrical calculations, deterministic rule-based fault detection, optional Gemini agents for diagnosis and planning, and a Streamlit + Plotly dashboard.
 
-## Install on Windows
+## What is implemented
 
-Use Python 3.11 and run these commands from this directory in PowerShell:
+- An IEEE 33-bus distribution feeder based on pandapower's `case33bw`, with named buses, lines, loads, five normally-open tie lines, line switches, and an upstream source transformer.
+- Load scenarios, line outages, transformer overload, abnormal source voltage, feeder-switch trips, and IEC 60909 three-phase short-circuit studies.
+- Rule-based alerts for voltage, thermal loading, unsupplied loads, line outages, switch state, and power-flow failure. Fault type and location are kept in a separate ground-truth field and are not passed into the agent workflow.
+- Four structured agents: diagnosis, impact analysis, restoration planning, and safety review. They share a local SQLite vector store and retrieve user-supplied engineering references.
+- Independent Pandapower validation for convergence, voltage, line/transformer loading, unsupplied loads, and radial topology. A bounded planning retry is available.
+- Explicit human approval before applying a validated plan to a temporary simulated network copy.
+- JSON simulation/workflow records and evaluation helpers for classification metrics, fault localization, and load-restoration percentage.
+
+## Windows setup
+
+Use Python 3.11 from the repository root in PowerShell:
 
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
 pip install -r requirements.txt
-Copy-Item .env.example .env
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-The API and simulations work without MySQL. Copying `.env.example` is optional. The database is enabled only when non-empty `DB_HOST`, `DB_USER`, and `DB_NAME` values are present. `DB_PASSWORD` may be empty (the common Laragon root setup), and `DB_PORT` defaults to `3306`.
+The dashboard and deterministic detection work without an API key. To enable Gemini agents and embedding-based retrieval, get a key from [Google AI Studio](https://aistudio.google.com/docs/api-key) and configure the local `.env` file:
 
-To enable MySQL persistence on Windows with Laragon, start MySQL and create the database and table by running `sql/create_tables.sql` in HeidiSQL or the MySQL client. Uncomment and set the `DB_*` values in `.env`; do not commit `.env`. Startup attempts a connection with a short timeout. If the database is stopped or unreachable, the service still starts and simulation results continue to be written to `data/results/` as JSON. When MySQL is reachable, runs are also saved to `scenario_runs`.
+```dotenv
+LLM_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+LLM_API_KEY=replace-with-your-new-gemini-api-key
+LLM_MODEL=gemini-helium
+LLM_EMBEDDING_MODEL=gemini-embedding-001
+```
 
-## Run a simulation
+The Gemini endpoint uses the OpenAI-compatible `/chat/completions` and `/embeddings` routes. Keep the key only in `.env`; do not commit it. When you run AI analysis or index references, the selected measurement context and document excerpts are sent to Gemini.
+
+### Add engineering references for RAG
+
+Upload `.txt`, `.md`, `.csv`, or `.json` files in the dashboard, or put them in `data/documents` and choose **Index documents**. Embeddings and chunks are stored in the local `data/rag.sqlite3` SQLite vector store. No engineering documents are bundled; use references you are authorized to use. PDF and DOCX ingestion are not implemented.
+
+## Start the application
+
+```powershell
+streamlit run dashboard/app.py
+```
+
+Open the URL printed by Streamlit (normally `http://localhost:8501`). Use the sidebar to run an operating scenario or inject a simulated fault. The dashboard contains network overview, measurements, alerts, agent analysis, and restoration/approval panels.
+
+## Command-line examples
 
 ```powershell
 python -m simulation.run --scenario normal_day
-python -m simulation.run --scenario line_outage --element L3
-python -m simulation.run --scenario sudden_spike --element LD4
-python -m simulation.run --fault feeder_breaker_trip --element SW_L3_A
+python -m simulation.run --scenario line_outage --element L8
+python -m simulation.run --scenario transformer_overload
+python -m simulation.run --scenario abnormal_voltage
+python -m simulation.run --scenario time_based_load --hour 19
+python -m simulation.run --fault feeder_breaker_trip --element SW_L8_A
+python -m simulation.run --short-circuit-bus BUS18 --short-circuit-case max
 ```
 
-Supported scenarios: `normal_day`, `peak_evening` (loads ×1.3), `sudden_spike` (one load ×1.8), `line_outage` (requires a named `--element`), and `transformer_overload` (loads behind transformer ×4). Fault types are `line_outage`, `transformer_overload`, and `feeder_breaker_trip`.
+Supported operating scenarios are `normal_day`, `peak_evening`, `sudden_spike`, `time_based_load`, `line_outage`, `transformer_overload`, and `abnormal_voltage`. Fault injection supports `line_outage`, `transformer_overload`, and `feeder_breaker_trip`. Short-circuit calculations are separate IEC 60909 studies and do not actuate any network.
 
-## Run the API
+## Workflow
 
-```powershell
-uvicorn api.main:app --reload
-```
+1. Build the baseline feeder and calculate power flow.
+2. Run an operating scenario or inject a simulated fault.
+3. Generate electrical measurements and rule-based alerts.
+4. Keep injected fault identity in a separate ground-truth field.
+5. If configured, pass only alerts, measurements, and topology to the four agents.
+6. Validate proposed switch operations on a temporary network copy.
+7. Require explicit human approval before simulating restoration.
+8. Save results under `data/results/`.
 
-Endpoints: `GET /health`, `GET /topology`, `GET /scenarios`, `POST /simulate`, `POST /inject-fault`, `GET /runs`, and `GET /runs/{id}`. Example request bodies:
-
-Only `GET /runs` and `GET /runs/{id}` require an available MySQL database. They return HTTP 503 with `{"detail":"Database not available"}` when it is not available. `/health` reports separate `database_configured` and `database_connected` flags. All other endpoints, including both simulation POST routes, work without MySQL; JSON results are still saved locally.
-
-```json
-{"scenario":"line_outage","params":{"element":"L3"}}
-```
-
-```json
-{"fault_type":"feeder_breaker_trip","element_id":"SW_L3_A"}
-```
-
-### Exact `GET /topology` response shape
-
-Each collection is an array. Component `id` values come from the component `name` column (the dataframe index is used only when a name is empty). Bus references and switch element references are resolved to names. Switch `element_type` contains pandapower's element code (`l` for line, `t` for transformer, `b` for bus).
-
-```json
-{
-  "buses": [{"id": "SW1", "vn_kv": 11.0, "in_service": true}],
-  "lines": [{"id": "L1", "from_bus": "SW1", "to_bus": "F1", "length_km": 0.5, "in_service": true}],
-  "trafos": [{"id": "TR1", "hv_bus": "SW1", "lv_bus": "TX_LV", "sn_mva": 0.5, "in_service": true}],
-  "loads": [{"id": "LD1", "bus": "F1", "p_mw": 0.12, "q_mvar": 0.04, "in_service": true}],
-  "switches": [{"id": "SW_L1_A", "bus": "SW1", "element": "L1", "element_type": "l", "closed": true}]
-}
-```
-
-## Stable result JSON
-
-Each CLI or API run writes a JSON file in `data/results/` and, when `.env` provides valid MySQL settings, a row in `scenario_runs`. Result keys are stable:
-
-```json
-{
-  "run_id": 1,
-  "timestamp": "2026-12-18T12:00:00+00:00",
-  "scenario": "line_outage",
-  "converged": true,
-  "bus_vm_pu": {"SW1": 1.0},
-  "line_loading_percent": {"L1": 12.3},
-  "trafo_loading_percent": {"TR1": 36.4},
-  "violations": [{"type": "loading", "element": "L1", "value": 101.2, "limit": 100}],
-  "unsupplied_buses": [],
-  "unsupplied_loads": []
-}
-```
-
-The maps contain named elements as keys. If power flow does not converge, `converged` is false and result maps are empty; topology-based unsupplied lists are still reported. Voltage violations use 0.95–1.05 pu limits. Line and transformer loading violations use a 100 percent limit.
+The LLM agents can recommend structured actions but cannot mutate the Pandapower network. The safety-review agent is advisory; the deterministic validator is authoritative for modeled constraints.
+The evaluation helper treats each switch operation as one discrete restoration step; it does not claim to model real elapsed time.
 
 ## Tests
 
 ```powershell
-pytest
+python -m pytest -q
 ```
